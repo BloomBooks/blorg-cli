@@ -319,6 +319,15 @@ test("a long JSON result reaches a pipe whole, even when the command ends with a
     assert.equal(r.json.books.length, 40);
 });
 
+test("saving the change record leaves alone a file of the person's beside it", async () => {
+    signIn("r:up");
+    fs.writeFileSync(path.join(cwd, "rec.json.tmp"), "kept");
+    const r = await dryThenWrite(hideA);
+    assert.equal(r.code, 0, r.err);
+    assert.equal(fs.readFileSync(path.join(cwd, "rec.json.tmp"), "utf8"), "kept");
+    assert.deepEqual(fs.readdirSync(cwd).filter((f) => f.includes("blorg-tmp")), []);
+});
+
 test("a book named twice is changed once", async () => {
     signIn("r:up");
     const r = await dryThenWrite(["set-field", "--library", "dev", "--record-id", "A", "--record-id", "A", "--field", "show.shellbook.user", "--value", "false"]);
@@ -393,6 +402,26 @@ test("with approval required, nothing changes until the person presses Approve, 
     assert.match(r.err, /^PROGRESS: all 1 book\(s\) done, 0 failed/m);
     assert.equal(fake.puts.length, 1);
     assert.equal(r.json.approvedInBrowser, true);
+});
+
+test("a sign-in saved while the approval page waits does not change which account makes the changes", async () => {
+    const p = await startApprovalWrite();
+    signIn("r:other"); // another terminal signs in as someone else
+    await fetch(`${p.url}/approve`, { method: "POST" });
+    const r = await p.done;
+    assert.equal(r.code, 0, r.err);
+    assert.deepEqual(fake.puts.map((x) => x.by), ["up@example.org"]);
+});
+
+test("a change record that another run saved while the approval page waited is not overwritten", async () => {
+    const p = await startApprovalWrite();
+    fs.writeFileSync(path.join(cwd, "rec.json"), "another run's record");
+    await fetch(`${p.url}/approve`, { method: "POST" });
+    const r = await p.done;
+    assert.equal(r.code, 1);
+    assert.match(r.err, /already exists/);
+    assert.equal(fake.puts.length, 0);
+    assert.equal(fs.readFileSync(path.join(cwd, "rec.json"), "utf8"), "another run's record");
 });
 
 test("Cancel on the approval page changes nothing and ends with exit code 1", async () => {

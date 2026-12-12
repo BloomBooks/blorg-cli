@@ -185,7 +185,13 @@ function needLibrary() {
     if (!lib) throw new UsageError(`--library must be dev or production, not "${which}".`);
 }
 const sessionFile = () => path.join(os.homedir(), ".blorg", `${which}.json`);
-const readSession = () => { try { return JSON.parse(fs.readFileSync(sessionFile(), "utf8")); } catch { return undefined; } };
+// Read once per command, so that a `blorg login` in another terminal while this command waits for
+// approval cannot change which account its writes are made as.
+let savedSession;
+const readSession = () => {
+    if (savedSession === undefined) { try { savedSession = JSON.parse(fs.readFileSync(sessionFile(), "utf8")); } catch { savedSession = null; } }
+    return savedSession ?? undefined;
+};
 function needSession() {
     const s = readSession();
     if (!s) throw new StopError(`Not signed in to ${which}.`, `Run: blorg login --library ${which}`);
@@ -339,8 +345,10 @@ function writeNewFile(file, content) {
 // Writes JSON by replacing the file in one step, so that a reader, or a run that stops partway,
 // never finds it half written.
 function writeJsonWhole(file, content, indent = 2) {
-    fs.writeFileSync(`${file}.tmp`, JSON.stringify(content, null, indent) + "\n");
-    fs.renameSync(`${file}.tmp`, file);
+    // A temporary name of blorg's own, so that no file the person keeps beside it is overwritten.
+    const temp = `${file}.${process.pid}-${crypto.randomBytes(4).toString("hex")}.blorg-tmp`;
+    fs.writeFileSync(temp, JSON.stringify(content, null, indent) + "\n");
+    fs.renameSync(temp, file);
 }
 
 const willChange = (plans) => plans.filter((p) => p.status === "will-change");
@@ -528,8 +536,10 @@ async function applyPlans(plans, me, recordFile, recordBase) {
     const save = () => writeJsonWhole(recordFile, record, record.complete ? 2 : 0);
     // The record is written before the first book changes, so a path that cannot be written
     // stops the command while nothing has changed.
-    try { save(); }
-    catch (e) { throw new StopError(`Cannot write the change record ${recordFile}: ${e.message}. Nothing was changed.`, "Give --save-change-record a path in a folder that exists and can be written."); }
+    // writeNewFile checks again that no file is there, because another run may have saved one
+    // while this one waited for approval.
+    try { writeNewFile(recordFile, record); }
+    catch (e) { throw e instanceof StopError ? e : new StopError(`Cannot write the change record ${recordFile}: ${e.message}. Nothing was changed.`, "Give --save-change-record a path in a folder that exists and can be written."); }
     let failed = 0;
     const todo = willChange(plans);
     for (const [i, p] of todo.entries()) {
