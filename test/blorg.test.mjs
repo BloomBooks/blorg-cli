@@ -228,11 +228,15 @@ test("a moderator may change the uploader's entry on someone else's book, and th
     assert.equal(r.json.books[0].uploader, "other@example.org");
 });
 
-/** Runs a change command's dry run, then the write with the dry run's plan id. `args` stop before --dry-run. */
-async function dryThenWrite(args, record = "rec.json", extra = []) {
+/** The plan id that a change command's dry run prints. `args` stop before --dry-run. */
+async function planIdOf(args) {
     const dry = await run(...args, "--dry-run");
     assert.equal(dry.code, 0, dry.err);
-    return run(...args, "--write", "--expect-plan", dry.json.planId, "--save-change-record", record, ...extra);
+    return dry.json.planId;
+}
+/** Runs a change command's dry run, then the write with the dry run's plan id. */
+async function dryThenWrite(args, record = "rec.json") {
+    return run(...args, "--write", "--expect-plan", await planIdOf(args), "--save-change-record", record);
 }
 const hideA = ["set-field", "--library", "dev", "--record-id", "A", "--field", "show.shellbook.user", "--value", "false"];
 const hideList = ["set-field", "--library", "dev", "--list", "l.json", "--field", "show.shellbook.user", "--value", "false"];
@@ -304,7 +308,7 @@ test("when every change fails, nothing changed, so the exit code is 1", async ()
 });
 
 test("a long JSON result reaches a pipe whole, even when the command ends with a failure exit code", async () => {
-    const many = Array.from({ length: 400 }, (_, i) => ({ objectId: `L${String(i).padStart(4, "0")}`, title: `A book with a fairly long title, number ${i}`, tags: ["long"], uploader: { objectId: "U1" }, show: { shellbook: { harvester: true } } }));
+    const many = Array.from({ length: 40 }, (_, i) => ({ objectId: `L${String(i).padStart(4, "0")}`, title: `${"A book with a very long title. ".repeat(60)}Number ${i}`, tags: ["long"], uploader: { objectId: "U1" }, show: { shellbook: { harvester: true } } }));
     await fake.close();
     fake = await startFakeParse({ users: USERS, books: many, refusePutFor: ["L0000"] });
     signIn("r:up");
@@ -312,7 +316,7 @@ test("a long JSON result reaches a pipe whole, even when the command ends with a
     const r = await dryThenWrite(hideList);
     assert.equal(r.code, 3, r.err);
     assert.ok(r.out.length > 70000, `only ${r.out.length} characters of output`);
-    assert.equal(r.json.books.length, 400);
+    assert.equal(r.json.books.length, 40);
 });
 
 test("a book named twice is changed once", async () => {
@@ -358,7 +362,6 @@ test("undo also checks a book that a stopped run left marked as writing", async 
     assert.equal(dry.json.books[0].after, null);
 });
 
-
 test("a book list file made on another library is refused", async () => {
     signIn("r:up");
     writeList("prod.json", ["A"], "production");
@@ -371,8 +374,7 @@ test("a book list file made on another library is refused", async () => {
 
 async function startApprovalWrite() {
     signIn("r:up");
-    const dry = await run(...hideA, "--dry-run");
-    const p = start([...hideA, "--write", "--expect-plan", dry.json.planId, "--save-change-record", "rec.json", "--require-approval", "--no-open"]);
+    const p = start([...hideA, "--write", "--expect-plan", await planIdOf(hideA), "--save-change-record", "rec.json", "--require-approval", "--no-open"]);
     const [, url] = await waitFor(p.stderr, /Waiting for approval in the browser: (\S+)/);
     return { ...p, url };
 }

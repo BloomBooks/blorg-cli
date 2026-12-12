@@ -192,7 +192,9 @@ function needSession() {
     return s;
 }
 
-async function parse(method, apiPath, { token, body } = {}) {
+// Every request carries the saved sign-in when there is one, so that records which only their
+// uploader or a moderator may read are found and changed. `login` passes the token it just received.
+async function parse(method, apiPath, { token = readSession()?.sessionToken, body } = {}) {
     const headers = { "X-Parse-Application-Id": lib.appId };
     if (token) headers["X-Parse-Session-Token"] = token;
     if (body) headers["Content-Type"] = "application/json";
@@ -245,11 +247,11 @@ function receiveSession() {
                 if (!data.sessionToken || !data.email) { res.writeHead(400).end(); return; }
                 res.writeHead(200).end();
                 clearTimeout(timer);
-                server.close();
+                closeAfter(res, server);
                 resolve({ sessionToken: data.sessionToken, email: data.email });
             });
         });
-        const timer = setTimeout(() => { server.close(); reject(new StopError("No sign-in arrived within 5 minutes.", `Run: blorg login --library ${which}`)); }, LOGIN_TIMEOUT_MS).unref();
+        const timer = setTimeout(() => { server.close(); server.closeAllConnections(); reject(new StopError("No sign-in arrived within 5 minutes.", `Run: blorg login --library ${which}`)); }, LOGIN_TIMEOUT_MS).unref();
         server.on("error", reject);
         server.listen(0, "localhost", () => {
             const url = `${lib.site}/login-for-editor?port=${server.address().port}`;
@@ -265,15 +267,12 @@ const BOOK_KEYS = "title,tags,show,uploader,inCirculation,brandingProjectName,li
 
 async function queryBooks(where) {
     const results = [];
-    // Reads carry the saved sign-in when there is one, so a record that only its uploader or a
-    // moderator may read is still found.
-    const token = readSession()?.sessionToken;
     for (let skip = 0; ; skip += 1000) {
         // Production answers a query address longer than about 1,100 characters with an empty 404,
         // so the query goes in the body of a POST that Parse treats as a GET. The order ends with
         // objectId because many records share a title, and pages taken with skip over an order
         // with ties can repeat or miss records.
-        const page = await parse("POST", "/classes/books", { token, body: { _method: "GET", where, limit: 1000, skip, order: "title,objectId", keys: `${BOOK_KEYS},uploader.username,langPointers.isoCode`, include: "uploader,langPointers" } });
+        const page = await parse("POST", "/classes/books", { body: { _method: "GET", where, limit: 1000, skip, order: "title,objectId", keys: `${BOOK_KEYS},uploader.username,langPointers.isoCode`, include: "uploader,langPointers" } });
         results.push(...page.results);
         if (page.results.length < 1000) return results;
     }
@@ -334,7 +333,23 @@ function readBlorgFile(file, kind, whereToGetOne) {
 
 function writeNewFile(file, content) {
     if (fs.existsSync(file) && !has("--overwrite")) throw new StopError(`${file} already exists.`, "Choose another file name, or add --overwrite.");
-    fs.writeFileSync(file, JSON.stringify(content, null, 2) + "\n");
+    writeJsonWhole(file, content);
+}
+
+// Writes JSON by replacing the file in one step, so that a reader, or a run that stops partway,
+// never finds it half written.
+function writeJsonWhole(file, content, indent = 2) {
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(content, null, indent) + "\n");
+    fs.renameSync(`${file}.tmp`, file);
+}
+
+const willChange = (plans) => plans.filter((p) => p.status === "will-change");
+
+// Stops a local server once the response in hand has been sent, closing the browser's kept-alive
+// connections too, so that blorg can exit.
+function closeAfter(res, server) {
+    res.on("finish", () => server.closeAllConnections());
+    server.close();
 }
 
 function title(book) { return (book.title ?? "").replace(/\s+/g, " ").trim(); }
@@ -479,7 +494,7 @@ async function approveInBrowser(c, description, plans, accountEmail, apply) {
             process.stderr.write(choice === "approve"
                 ? `APPROVED in the browser at ${new Date().toLocaleTimeString()}; changing ${c.willChange} book(s) on ${which} now.\n`
                 : `CANCELLED in the browser at ${new Date().toLocaleTimeString()}; nothing will change.\n`);
-            const reply = (body) => { res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(body)); server.close(); };
+            const reply = (body) => { res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(body)); closeAfter(res, server); };
             if (choice === "cancel") {
                 reply({ summary: "Cancelled. Nothing was changed. You can close this page." });
                 reject(new StopError("The person pressed Cancel on the approval page. Nothing was changed.", "Ask the person in chat what they want changed instead."));
@@ -494,7 +509,7 @@ async function approveInBrowser(c, description, plans, accountEmail, apply) {
                 reject(e);
             }
         });
-        const timer = setTimeout(() => { server.close(); reject(new StopError("Nobody answered the approval page within 30 minutes. Nothing was changed.", "Ask the person in chat whether they still want the change, then run the --write again.")); }, APPROVAL_TIMEOUT_MS).unref();
+        const timer = setTimeout(() => { server.close(); server.closeAllConnections(); reject(new StopError("Nobody answered the approval page within 30 minutes. Nothing was changed.", "Ask the person in chat whether they still want the change, then run the --write again.")); }, APPROVAL_TIMEOUT_MS).unref();
         server.on("error", reject);
         server.listen(0, "127.0.0.1", () => {
             const url = `http://127.0.0.1:${server.address().port}/${token}`;
@@ -507,20 +522,19 @@ async function approveInBrowser(c, description, plans, accountEmail, apply) {
 // Changes each planned book. The change record in `recordFile` lists each book as "writing" before
 // its change is sent, and is saved by replacing the file whole, so that if the run stops at any
 // point the record is readable and names every book that may have changed; undo checks each one.
-async function applyPlans(plans, me, session, recordFile, recordBase) {
+async function applyPlans(plans, me, recordFile, recordBase) {
     const record = { blorg: "change record", library: which, account: me.email, madeAt: new Date().toISOString(), ...recordBase, complete: false, books: [] };
-    const save = () => {
-        fs.writeFileSync(`${recordFile}.tmp`, JSON.stringify(record, null, 2) + "\n");
-        fs.renameSync(`${recordFile}.tmp`, recordFile);
-    };
+    // Saved compactly while the write runs (the file is rewritten once per book), readably at the end.
+    const save = () => writeJsonWhole(recordFile, record, record.complete ? 2 : 0);
     // The record is written before the first book changes, so a path that cannot be written
     // stops the command while nothing has changed.
-    try { writeNewFile(recordFile, record); }
-    catch (e) { throw e instanceof StopError ? e : new StopError(`Cannot write the change record ${recordFile}: ${e.message}. Nothing was changed.`, "Give --save-change-record a path in a folder that exists and can be written."); }
+    try { save(); }
+    catch (e) { throw new StopError(`Cannot write the change record ${recordFile}: ${e.message}. Nothing was changed.`, "Give --save-change-record a path in a folder that exists and can be written."); }
     let failed = 0;
-    const todo = plans.filter((x) => x.status === "will-change");
+    const todo = willChange(plans);
     for (const [i, p] of todo.entries()) {
         if (i > 0 && i % 50 === 0) process.stderr.write(`PROGRESS: ${i} of ${todo.length} book(s) done, ${failed} failed.\n`);
+        // Each save also records the outcome of the book before, so one save per book is enough.
         const line = { recordId: p.recordId, title: p.title, field: p.field, before: p.before, after: p.after, status: "writing" };
         record.books.push(line);
         save();
@@ -529,20 +543,19 @@ async function applyPlans(plans, me, session, recordFile, recordBase) {
             // site does. (Parse's dot-notation update of one entry is not used: on dev it replaced
             // the whole show.<button> object with the value.)
             const [, name, entry] = p.field.split(".");
-            const fresh = await parse("GET", `/classes/books/${p.recordId}?keys=show`, { token: session.sessionToken });
+            const fresh = await parse("GET", `/classes/books/${p.recordId}?keys=show`);
             const show = fresh.show ?? {};
             show[name] = { ...show[name] };
             const current = show[name][entry] ?? null;
             if (current !== p.before) throw new Error(`${p.field} changed since the dry run (now ${JSON.stringify(current)}).`);
             if (p.after === null) delete show[name][entry]; else show[name][entry] = p.after;
-            await parse("PUT", `/classes/books/${p.recordId}`, { token: session.sessionToken, body: { show, updateSource: "libraryUserControl" } });
+            await parse("PUT", `/classes/books/${p.recordId}`, { body: { show, updateSource: "libraryUserControl" } });
             line.status = "changed";
         } catch (e) {
             failed++;
             line.status = "failed";
             line.error = e.message;
         }
-        save();
     }
     record.complete = true;
     save();
@@ -553,7 +566,7 @@ async function applyPlans(plans, me, session, recordFile, recordBase) {
 // Names the exact set of changes a plan would make: which books, which entry, from what to what.
 // A write must repeat the dry run's plan id, so it cannot change other books than the dry run showed.
 function planId(plans) {
-    const changes = plans.filter((p) => p.status === "will-change").map((p) => [p.recordId, p.field, p.before, p.after]).sort();
+    const changes = willChange(plans).map((p) => [p.recordId, p.field, p.before, p.after]).sort();
     return crypto.createHash("sha256").update(JSON.stringify(changes)).digest("hex").slice(0, 12);
 }
 
@@ -577,7 +590,7 @@ async function changeCommand(makePlans, describe, recordBase) {
     // Checked here too, so that a person is not asked to approve a write that would then stop.
     if (fs.existsSync(recordFile) && !has("--overwrite")) throw new StopError(`${recordFile} already exists.`, "Choose another file name, or add --overwrite.");
     const apply = async () => {
-        const { record, failed } = await applyPlans(plans, me, session, recordFile, recordBase);
+        const { record, failed } = await applyPlans(plans, me, recordFile, recordBase);
         return { record, failed, summary: `On ${which}: changed ${c.willChange - failed} book(s), failed on ${failed}.` };
     };
     const needsApproval = which === "production" || has("--require-approval");
@@ -670,8 +683,8 @@ async function main() {
             const file = one("--change-record");
             if (!file) throw new UsageError("--change-record <file> is required.");
             const rec = readBlorgFile(file, "change record", "Give the change record file that a --write saved.");
-            // A book still marked "writing" may have changed before the run stopped; undo checks it like the rest.
-            const changed = rec.books.filter((b) => b.status === "changed" || b.status === "writing");
+            // Every book that may have changed, including one still marked "writing" by a run that stopped.
+            const changed = rec.books.filter((b) => b.status !== "failed");
             await changeCommand(async (me) => {
                 const books = await readBooks(changed.map((b) => b.recordId));
                 return books.map((book, i) => {
