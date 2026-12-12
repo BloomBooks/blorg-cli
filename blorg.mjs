@@ -557,8 +557,10 @@ async function applyPlans(plans, me, recordFile, recordBase) {
         save();
         try {
             // Read the book again just before changing it, and send the whole show object as the
-            // site does. (Parse's dot-notation update of one entry is not used: on dev it replaced
-            // the whole show.<button> object with the value.)
+            // site does. So a button change that someone else saves on this book between this read
+            // and the PUT is lost; the gap is one round trip, and the site's own control has the
+            // same gap. Parse's dot-notation update of one entry is not used: on dev it replaced
+            // the whole show.<button> object with the value. Parse has no "write only if unchanged".
             const [, name, entry] = p.field.split(".");
             const fresh = await parse("GET", `/classes/books/${p.recordId}?keys=show`);
             const show = fresh.show ?? {};
