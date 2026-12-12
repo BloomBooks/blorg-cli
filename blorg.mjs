@@ -187,10 +187,13 @@ function needLibrary() {
 const sessionFile = () => path.join(os.homedir(), ".blorg", `${which}.json`);
 // Read once per command, so that a `blorg login` in another terminal while this command waits for
 // approval cannot change which account its writes are made as.
-let savedSession;
+let sessionRead = false, savedSession;
 const readSession = () => {
-    if (savedSession === undefined) { try { savedSession = JSON.parse(fs.readFileSync(sessionFile(), "utf8")); } catch { savedSession = null; } }
-    return savedSession ?? undefined;
+    if (!sessionRead) {
+        sessionRead = true;
+        try { savedSession = JSON.parse(fs.readFileSync(sessionFile(), "utf8")); } catch { savedSession = undefined; }
+    }
+    return savedSession;
 };
 function needSession() {
     const s = readSession();
@@ -337,8 +340,12 @@ function readBlorgFile(file, kind, whereToGetOne) {
     return content;
 }
 
-function writeNewFile(file, content) {
+function refuseExisting(file) {
     if (fs.existsSync(file) && !has("--overwrite")) throw new StopError(`${file} already exists.`, "Choose another file name, or add --overwrite.");
+}
+
+function writeNewFile(file, content) {
+    refuseExisting(file);
     writeJsonWhole(file, content);
 }
 
@@ -346,7 +353,7 @@ function writeNewFile(file, content) {
 // never finds it half written.
 function writeJsonWhole(file, content, indent = 2) {
     // A temporary name of blorg's own, so that no file the person keeps beside it is overwritten.
-    const temp = `${file}.${process.pid}-${crypto.randomBytes(4).toString("hex")}.blorg-tmp`;
+    const temp = `${file}.${crypto.randomUUID()}.blorg-tmp`;
     fs.writeFileSync(temp, JSON.stringify(content, null, indent) + "\n");
     fs.renameSync(temp, file);
 }
@@ -534,12 +541,12 @@ async function applyPlans(plans, me, recordFile, recordBase) {
     const record = { blorg: "change record", library: which, account: me.email, madeAt: new Date().toISOString(), ...recordBase, complete: false, books: [] };
     // Saved compactly while the write runs (the file is rewritten once per book), readably at the end.
     const save = () => writeJsonWhole(recordFile, record, record.complete ? 2 : 0);
-    // The record is written before the first book changes, so a path that cannot be written
-    // stops the command while nothing has changed.
-    // writeNewFile checks again that no file is there, because another run may have saved one
-    // while this one waited for approval.
-    try { writeNewFile(recordFile, record); }
-    catch (e) { throw e instanceof StopError ? e : new StopError(`Cannot write the change record ${recordFile}: ${e.message}. Nothing was changed.`, "Give --save-change-record a path in a folder that exists and can be written."); }
+    // The record is first saved before any book changes, so that a path that cannot be written
+    // stops the command while nothing has changed. The path is checked again because another run
+    // may have saved a record there while this one waited for approval.
+    refuseExisting(recordFile);
+    try { save(); }
+    catch (e) { throw new StopError(`Cannot write the change record ${recordFile}: ${e.message}. Nothing was changed.`, "Give --save-change-record a path in a folder that exists and can be written."); }
     let failed = 0;
     const todo = willChange(plans);
     for (const [i, p] of todo.entries()) {
@@ -598,7 +605,7 @@ async function changeCommand(makePlans, describe, recordBase) {
     if (one("--expect-plan") !== id) throw new StopError(`The changes this write would make are not the ones the dry run showed (plan ${id} now, ${one("--expect-plan")} expected; ${c.willChange} book(s) would change now). Nothing was changed.`, "Run the dry run again, look at what moved, and use its planId.");
     const recordFile = one("--save-change-record");
     // Checked here too, so that a person is not asked to approve a write that would then stop.
-    if (fs.existsSync(recordFile) && !has("--overwrite")) throw new StopError(`${recordFile} already exists.`, "Choose another file name, or add --overwrite.");
+    refuseExisting(recordFile);
     const apply = async () => {
         const { record, failed } = await applyPlans(plans, me, recordFile, recordBase);
         return { record, failed, summary: `On ${which}: changed ${c.willChange - failed} book(s), failed on ${failed}.` };
