@@ -115,12 +115,13 @@ whether it would change, then the counts: would change, already as asked, could 
 `--write` does the same, then changes each book: it reads the book again just before the change,
 refuses a book whose entry changed since the dry run, and changes only the named entry. It also needs:
 
-- `--expect-changes <n>`: the number of books that the dry run said would change. If the number
-  differs now, the command stops before changing anything and says what moved.
+- `--expect-plan <planId>`: the plan id that the dry run printed. It names exactly which books
+  would change, which entry, and from what to what. If the changes would differ now, the command
+  stops before changing anything and says so.
 - `--save-change-record <file>`: where to keep, per book, the value before and after. The command
   refuses to write without it.
 
-`blorg undo --library … --change-record <file> (--dry-run | --write --expect-changes <n> --save-change-record <file>)` puts back
+`blorg undo --library … --change-record <file> (--dry-run | --write --expect-plan <planId> --save-change-record <file>)` puts back
 the old values, skipping (and listing) any book whose value someone has changed since.
 
 ## A person approves every write to production

@@ -62,7 +62,7 @@ READING BOOKS
 CHANGING BOOKS
   blorg set-field --library <dev|production> (--list <book list file> | --record-id <id> ...)
                   --field <name> --value <value>
-                  (--dry-run | --write --expect-changes <n> --save-change-record <file>)
+                  (--dry-run | --write --expect-plan <planId> --save-change-record <file>)
       --field is the stored field to change, such as show.shellbook.user. The record keeps the
       uploader's choice (.user) and a moderator's choice (.librarian) for each button separately,
       and the command changes only the one named. Run \`blorg fields\` for every field, its values,
@@ -70,12 +70,13 @@ CHANGING BOOKS
       Example: hide "Translate into your language!" as the uploader's choice:
         blorg set-field --library dev --list books.json --field show.shellbook.user --value false --dry-run
   blorg undo      --library <dev|production> --change-record <file>
-                  (--dry-run | --write --expect-changes <n> --save-change-record <file>)
+                  (--dry-run | --write --expect-plan <planId> --save-change-record <file>)
 
   Always run --dry-run first. It reads every book and reports, per book, the value now, the value
   the change would store, and whether the button or setting that people see would change.
-  --write then needs --expect-changes, the "willChange" count from the dry run. If the count is
-  different when the write starts, nothing is changed. --save-change-record is required; undo uses it.
+  --write then needs --expect-plan, the "planId" the dry run printed, which names exactly which books
+  would change and how. If the changes would be different when the write starts, nothing is changed.
+  --save-change-record is required; undo uses it.
 
   A person approves every write to production. The agent runs the dry run, tells the person in
   chat what it found, then runs the --write itself. blorg opens a page in the person's browser that
@@ -134,7 +135,7 @@ const argv = process.argv.slice(2);
 const command = argv[0];
 // The options each command accepts; any other option is an error, so a mistyped or misplaced
 // option never passes silently.
-const WRITE_OPTIONS = ["dry-run", "write", "expect-changes", "save-change-record", "overwrite", "require-approval", "no-open"];
+const WRITE_OPTIONS = ["dry-run", "write", "expect-plan", "save-change-record", "overwrite", "require-approval", "no-open"];
 const COMMAND_OPTIONS = {
     fields: [],
     login: ["library", "no-open"],
@@ -170,7 +171,8 @@ const has = (name) => !!options[name];
 function out(result) { process.stdout.write(JSON.stringify(result, null, 2) + "\n"); }
 function fail(code, error, whatToDo) {
     process.stderr.write(JSON.stringify({ error, whatToDo }, null, 2) + "\n");
-    process.exit(code);
+    // exitCode rather than exit(), so that output still being written to a pipe is not cut off.
+    process.exitCode = code;
 }
 
 // ---------- library, sign-in ----------
@@ -247,7 +249,7 @@ function receiveSession() {
                 resolve({ sessionToken: data.sessionToken, email: data.email });
             });
         });
-        const timer = setTimeout(() => { server.close(); reject(new StopError("No sign-in arrived within 5 minutes.", `Run: blorg login --library ${which}`)); }, LOGIN_TIMEOUT_MS);
+        const timer = setTimeout(() => { server.close(); reject(new StopError("No sign-in arrived within 5 minutes.", `Run: blorg login --library ${which}`)); }, LOGIN_TIMEOUT_MS).unref();
         server.on("error", reject);
         server.listen(0, "localhost", () => {
             const url = `${lib.site}/login-for-editor?port=${server.address().port}`;
@@ -492,7 +494,7 @@ async function approveInBrowser(c, description, plans, accountEmail, apply) {
                 reject(e);
             }
         });
-        const timer = setTimeout(() => { server.close(); reject(new StopError("Nobody answered the approval page within 30 minutes. Nothing was changed.", "Ask the person in chat whether they still want the change, then run the --write again.")); }, APPROVAL_TIMEOUT_MS);
+        const timer = setTimeout(() => { server.close(); reject(new StopError("Nobody answered the approval page within 30 minutes. Nothing was changed.", "Ask the person in chat whether they still want the change, then run the --write again.")); }, APPROVAL_TIMEOUT_MS).unref();
         server.on("error", reject);
         server.listen(0, "127.0.0.1", () => {
             const url = `http://127.0.0.1:${server.address().port}/${token}`;
@@ -502,11 +504,15 @@ async function approveInBrowser(c, description, plans, accountEmail, apply) {
     });
 }
 
-// Changes each planned book, keeping the change record in `recordFile` up to date after every book,
-// so that undo can reverse whatever was changed even if the run stops partway.
+// Changes each planned book. The change record in `recordFile` lists each book as "writing" before
+// its change is sent, and is saved by replacing the file whole, so that if the run stops at any
+// point the record is readable and names every book that may have changed; undo checks each one.
 async function applyPlans(plans, me, session, recordFile, recordBase) {
     const record = { blorg: "change record", library: which, account: me.email, madeAt: new Date().toISOString(), ...recordBase, complete: false, books: [] };
-    const save = () => fs.writeFileSync(recordFile, JSON.stringify(record, null, 2) + "\n");
+    const save = () => {
+        fs.writeFileSync(`${recordFile}.tmp`, JSON.stringify(record, null, 2) + "\n");
+        fs.renameSync(`${recordFile}.tmp`, recordFile);
+    };
     // The record is written before the first book changes, so a path that cannot be written
     // stops the command while nothing has changed.
     try { writeNewFile(recordFile, record); }
@@ -515,21 +521,26 @@ async function applyPlans(plans, me, session, recordFile, recordBase) {
     const todo = plans.filter((x) => x.status === "will-change");
     for (const [i, p] of todo.entries()) {
         if (i > 0 && i % 50 === 0) process.stderr.write(`PROGRESS: ${i} of ${todo.length} book(s) done, ${failed} failed.\n`);
-        const line = { recordId: p.recordId, title: p.title, field: p.field, before: p.before, after: p.after };
+        const line = { recordId: p.recordId, title: p.title, field: p.field, before: p.before, after: p.after, status: "writing" };
+        record.books.push(line);
+        save();
         try {
-            // Read the book again just before changing it, and send the whole show object as the site does.
+            // Read the book again just before changing it, and send the whole show object as the
+            // site does. (Parse's dot-notation update of one entry is not used: on dev it replaced
+            // the whole show.<button> object with the value.)
             const [, name, entry] = p.field.split(".");
-            const fresh = await parse("GET", `/classes/books/${p.recordId}?keys=show`);
+            const fresh = await parse("GET", `/classes/books/${p.recordId}?keys=show`, { token: session.sessionToken });
             const show = fresh.show ?? {};
             show[name] = { ...show[name] };
             const current = show[name][entry] ?? null;
             if (current !== p.before) throw new Error(`${p.field} changed since the dry run (now ${JSON.stringify(current)}).`);
             if (p.after === null) delete show[name][entry]; else show[name][entry] = p.after;
             await parse("PUT", `/classes/books/${p.recordId}`, { token: session.sessionToken, body: { show, updateSource: "libraryUserControl" } });
-            record.books.push({ ...line, status: "changed" });
+            line.status = "changed";
         } catch (e) {
             failed++;
-            record.books.push({ ...line, status: "failed", error: e.message });
+            line.status = "failed";
+            line.error = e.message;
         }
         save();
     }
@@ -539,22 +550,29 @@ async function applyPlans(plans, me, session, recordFile, recordBase) {
     return { record, failed };
 }
 
+// Names the exact set of changes a plan would make: which books, which entry, from what to what.
+// A write must repeat the dry run's plan id, so it cannot change other books than the dry run showed.
+function planId(plans) {
+    const changes = plans.filter((p) => p.status === "will-change").map((p) => [p.recordId, p.field, p.before, p.after]).sort();
+    return crypto.createHash("sha256").update(JSON.stringify(changes)).digest("hex").slice(0, 12);
+}
+
 async function changeCommand(makePlans, describe, recordBase) {
     const dry = has("--dry-run"), write = has("--write");
     if (dry === write) throw new UsageError("Give exactly one of --dry-run or --write. Run --dry-run first.");
-    if (write && (one("--expect-changes") === undefined || !one("--save-change-record")))
-        throw new UsageError("--write needs --expect-changes <the willChange count from the dry run> and --save-change-record <file>.");
+    if (write && (!one("--expect-plan") || !one("--save-change-record")))
+        throw new UsageError("--write needs --expect-plan <the planId from the dry run> and --save-change-record <file>.");
     const session = needSession();
     const me = await account(session);
     const plans = await makePlans(me);
     const c = counts(plans);
-    const result = { library: which, account: me.email, accountIsModerator: me.moderator, dryRun: dry, change: describe, counts: c };
+    const id = planId(plans);
+    const result = { library: which, account: me.email, accountIsModerator: me.moderator, dryRun: dry, change: describe, planId: id, counts: c };
     if (dry) {
-        out({ ...result, summary: `Dry run on ${which}: ${c.willChange} book(s) would change, ${c.alreadyAsAsked} already as asked, ${c.cannotChange} cannot be changed${c.stillNotAsAskedAfterChange ? `, and on ${c.stillNotAsAskedAfterChange} the result people see would still differ from what was asked (see "warning")` : ""}. Nothing was changed.`, books: plans });
+        out({ ...result, summary: `Dry run on ${which}: ${c.willChange} book(s) would change, ${c.alreadyAsAsked} already as asked, ${c.cannotChange} cannot be changed${c.stillNotAsAskedAfterChange ? `, and on ${c.stillNotAsAskedAfterChange} the result people see would still differ from what was asked (see "warning")` : ""}. Nothing was changed. To make these changes, run the same command with --write --expect-plan ${id} --save-change-record <file>.`, books: plans });
         return;
     }
-    const expected = Number(one("--expect-changes"));
-    if (expected !== c.willChange) throw new StopError(`The dry run expected ${expected} change(s), but ${c.willChange} book(s) would change now. Nothing was changed.`, "Run the dry run again and look at what moved.");
+    if (one("--expect-plan") !== id) throw new StopError(`The changes this write would make are not the ones the dry run showed (plan ${id} now, ${one("--expect-plan")} expected; ${c.willChange} book(s) would change now). Nothing was changed.`, "Run the dry run again, look at what moved, and use its planId.");
     const recordFile = one("--save-change-record");
     // Checked here too, so that a person is not asked to approve a write that would then stop.
     if (fs.existsSync(recordFile) && !has("--overwrite")) throw new StopError(`${recordFile} already exists.`, "Choose another file name, or add --overwrite.");
@@ -567,7 +585,7 @@ async function changeCommand(makePlans, describe, recordBase) {
     const { record, failed, summary } = needsApproval ? await approveInBrowser(c, describe, plans, me.email, apply) : await apply();
     out({ ...result, approvedInBrowser: needsApproval, summary: `${summary} The change record is ${path.resolve(recordFile)}.`, changeRecord: path.resolve(recordFile), books: record.books });
     // Exit code 3 means some books changed and others failed; when every one failed, nothing changed.
-    if (failed) process.exit(failed === c.willChange ? 1 : 3);
+    if (failed) process.exitCode = failed === c.willChange ? 1 : 3;
 }
 
 // ---------- commands ----------
@@ -652,7 +670,8 @@ async function main() {
             const file = one("--change-record");
             if (!file) throw new UsageError("--change-record <file> is required.");
             const rec = readBlorgFile(file, "change record", "Give the change record file that a --write saved.");
-            const changed = rec.books.filter((b) => b.status === "changed");
+            // A book still marked "writing" may have changed before the run stopped; undo checks it like the rest.
+            const changed = rec.books.filter((b) => b.status === "changed" || b.status === "writing");
             await changeCommand(async (me) => {
                 const books = await readBooks(changed.map((b) => b.recordId));
                 return books.map((book, i) => {
@@ -674,6 +693,6 @@ try {
     await main();
 } catch (e) {
     if (e instanceof UsageError) fail(2, e.message, "Run: blorg help");
-    if (e instanceof StopError) fail(1, e.message, e.whatToDo);
-    fail(1, e.message, "This is a fault in blorg; report it.");
+    else if (e instanceof StopError) fail(1, e.message, e.whatToDo);
+    else fail(1, e.message, "This is a fault in blorg; report it.");
 }

@@ -228,23 +228,55 @@ test("a moderator may change the uploader's entry on someone else's book, and th
     assert.equal(r.json.books[0].uploader, "other@example.org");
 });
 
-test("a write stops before changing anything when the count differs from what the dry run expected", async () => {
+/** Runs a change command's dry run, then the write with the dry run's plan id. `args` stop before --dry-run. */
+async function dryThenWrite(args, record = "rec.json", extra = []) {
+    const dry = await run(...args, "--dry-run");
+    assert.equal(dry.code, 0, dry.err);
+    return run(...args, "--write", "--expect-plan", dry.json.planId, "--save-change-record", record, ...extra);
+}
+const hideA = ["set-field", "--library", "dev", "--record-id", "A", "--field", "show.shellbook.user", "--value", "false"];
+const hideList = ["set-field", "--library", "dev", "--list", "l.json", "--field", "show.shellbook.user", "--value", "false"];
+
+test("a write stops before changing anything when its plan id is not the dry run's", async () => {
     signIn("r:up");
-    const r = await run("set-field", "--library", "dev", "--record-id", "A", "--field", "show.shellbook.user", "--value", "false", "--write", "--expect-changes", "2", "--save-change-record", "rec.json");
+    const r = await run(...hideA, "--write", "--expect-plan", "000000000000", "--save-change-record", "rec.json");
     assert.equal(r.code, 1);
-    assert.match(r.error.error, /expected 2/);
+    assert.match(r.error.error, /not the ones the dry run showed/);
     assert.equal(fake.puts.length, 0);
     assert.equal(fs.existsSync(path.join(cwd, "rec.json")), false);
 });
 
+test("a write refuses when different books would change, even if their number is the same", async () => {
+    signIn("r:up");
+    writeList("l.json", ["A", "B"]);
+    fake.books.find((b) => b.objectId === "B").show.shellbook.user = false;
+    const dry = await run(...hideList, "--dry-run");
+    assert.deepEqual(dry.json.books.filter((b) => b.status === "will-change").map((b) => b.recordId), ["A"]);
+    fake.books.find((b) => b.objectId === "A").show.shellbook.user = false;
+    delete fake.books.find((b) => b.objectId === "B").show.shellbook.user;
+    const r = await run(...hideList, "--write", "--expect-plan", dry.json.planId, "--save-change-record", "rec.json");
+    assert.equal(r.code, 1);
+    assert.equal(fake.puts.length, 0);
+});
+
 test("a write changes only the named entry, keeps the rest of show, and saves a change record", async () => {
     signIn("r:up");
-    const r = await run("set-field", "--library", "dev", "--record-id", "A", "--field", "show.shellbook.user", "--value", "false", "--write", "--expect-changes", "1", "--save-change-record", "rec.json");
+    const r = await dryThenWrite(hideA);
     assert.equal(r.code, 0, r.err);
     assert.equal(fake.puts.length, 1);
     assert.deepEqual(fake.puts[0].body.show, { shellbook: { harvester: true, user: false }, pdf: { user: true } });
     const rec = JSON.parse(fs.readFileSync(path.join(cwd, "rec.json"), "utf8"));
+    assert.equal(rec.complete, true);
     assert.deepEqual(rec.books.map((b) => [b.recordId, b.field, b.before, b.after, b.status]), [["A", "show.shellbook.user", null, false, "changed"]]);
+});
+
+test("a write can change a book that only signed-in accounts may read", async () => {
+    await fake.close();
+    fake = await startFakeParse({ users: USERS, books: [{ objectId: "P", title: "Private", tags: [], uploader: { objectId: "U1" }, private: true, show: { shellbook: { harvester: true } } }] });
+    signIn("r:up");
+    const r = await dryThenWrite(["set-field", "--library", "dev", "--record-id", "P", "--field", "show.shellbook.user", "--value", "false"]);
+    assert.equal(r.code, 0, r.err);
+    assert.deepEqual(fake.puts.map((p) => p.objectId), ["P"]);
 });
 
 test("a write goes on past a book that Parse refuses, records it as failed, and ends with exit code 3", async () => {
@@ -252,7 +284,7 @@ test("a write goes on past a book that Parse refuses, records it as failed, and 
     fake = await startFakeParse({ users: USERS, books: BOOKS, refusePutFor: ["A"] });
     signIn("r:up");
     writeList("l.json", ["A", "B"]);
-    const r = await run("set-field", "--library", "dev", "--list", "l.json", "--field", "show.shellbook.user", "--value", "false", "--write", "--expect-changes", "2", "--save-change-record", "rec.json");
+    const r = await dryThenWrite(hideList);
     assert.equal(r.code, 3, r.err);
     const rec = JSON.parse(fs.readFileSync(path.join(cwd, "rec.json"), "utf8"));
     const byId = Object.fromEntries(rec.books.map((b) => [b.recordId, b]));
@@ -266,39 +298,42 @@ test("when every change fails, nothing changed, so the exit code is 1", async ()
     await fake.close();
     fake = await startFakeParse({ users: USERS, books: BOOKS, refusePutFor: ["A"] });
     signIn("r:up");
-    const r = await run("set-field", "--library", "dev", "--record-id", "A", "--field", "show.shellbook.user", "--value", "false", "--write", "--expect-changes", "1", "--save-change-record", "rec.json");
+    const r = await dryThenWrite(hideA);
     assert.equal(r.code, 1, r.err);
     assert.equal(fake.puts.length, 0);
 });
 
+test("a long JSON result reaches a pipe whole, even when the command ends with a failure exit code", async () => {
+    const many = Array.from({ length: 400 }, (_, i) => ({ objectId: `L${String(i).padStart(4, "0")}`, title: `A book with a fairly long title, number ${i}`, tags: ["long"], uploader: { objectId: "U1" }, show: { shellbook: { harvester: true } } }));
+    await fake.close();
+    fake = await startFakeParse({ users: USERS, books: many, refusePutFor: ["L0000"] });
+    signIn("r:up");
+    await run("find", "--library", "dev", "--in-circulation", "any", "--tag", "long", "--save-list", "l.json");
+    const r = await dryThenWrite(hideList);
+    assert.equal(r.code, 3, r.err);
+    assert.ok(r.out.length > 70000, `only ${r.out.length} characters of output`);
+    assert.equal(r.json.books.length, 400);
+});
+
 test("a book named twice is changed once", async () => {
     signIn("r:up");
-    const r = await run("set-field", "--library", "dev", "--record-id", "A", "--record-id", "A", "--field", "show.shellbook.user", "--value", "false", "--write", "--expect-changes", "1", "--save-change-record", "rec.json");
+    const r = await dryThenWrite(["set-field", "--library", "dev", "--record-id", "A", "--record-id", "A", "--field", "show.shellbook.user", "--value", "false"]);
     assert.equal(r.code, 0, r.err);
     assert.equal(fake.puts.length, 1);
 });
 
 test("a change record path that cannot be written stops the write before any book changes", async () => {
     signIn("r:up");
-    const r = await run("set-field", "--library", "dev", "--record-id", "A", "--field", "show.shellbook.user", "--value", "false", "--write", "--expect-changes", "1", "--save-change-record", path.join("no-such-folder", "rec.json"));
+    const r = await dryThenWrite(hideA, path.join("no-such-folder", "rec.json"));
     assert.equal(r.code, 1);
     assert.match(r.error.error, /Cannot write the change record/);
     assert.equal(fake.puts.length, 0);
 });
 
-test("the change record is complete after a write, so undo knows every book it changed", async () => {
-    signIn("r:up");
-    writeList("l.json", ["A", "B"]);
-    await run("set-field", "--library", "dev", "--list", "l.json", "--field", "show.shellbook.user", "--value", "false", "--write", "--expect-changes", "2", "--save-change-record", "rec.json");
-    const rec = JSON.parse(fs.readFileSync(path.join(cwd, "rec.json"), "utf8"));
-    assert.equal(rec.complete, true);
-    assert.equal(rec.books.length, 2);
-});
-
 test("undo puts the old value back, and leaves alone a book that someone changed since", async () => {
     signIn("r:up");
     writeList("l.json", ["A", "B"]);
-    const w = await run("set-field", "--library", "dev", "--list", "l.json", "--field", "show.shellbook.user", "--value", "false", "--write", "--expect-changes", "2", "--save-change-record", "rec.json");
+    const w = await dryThenWrite(hideList);
     assert.equal(w.code, 0, w.err);
     fake.books.find((b) => b.objectId === "B").show.shellbook.user = true; // someone else's later change
     const dry = await run("undo", "--library", "dev", "--change-record", "rec.json", "--dry-run");
@@ -306,11 +341,23 @@ test("undo puts the old value back, and leaves alone a book that someone changed
     assert.equal(byId.A.status, "will-change");
     assert.equal(byId.A.after, null);
     assert.equal(byId.B.status, "cannot-change");
-    const u = await run("undo", "--library", "dev", "--change-record", "rec.json", "--write", "--expect-changes", "1", "--save-change-record", "undo.json");
+    const u = await run("undo", "--library", "dev", "--change-record", "rec.json", "--write", "--expect-plan", dry.json.planId, "--save-change-record", "undo.json");
     assert.equal(u.code, 0, u.err);
     assert.deepEqual(fake.books.find((b) => b.objectId === "A").show.shellbook, { harvester: true });
     assert.equal(fake.books.find((b) => b.objectId === "B").show.shellbook.user, true);
 });
+
+test("undo also checks a book that a stopped run left marked as writing", async () => {
+    signIn("r:up");
+    fake.books.find((b) => b.objectId === "A").show.shellbook.user = false; // the write reached Parse before the run stopped
+    fs.writeFileSync(path.join(cwd, "rec.json"), JSON.stringify({ blorg: "change record", library: "dev", complete: false, books: [
+        { recordId: "A", title: "Book A", field: "show.shellbook.user", before: null, after: false, status: "writing" },
+    ] }));
+    const dry = await run("undo", "--library", "dev", "--change-record", "rec.json", "--dry-run");
+    assert.equal(dry.json.books[0].status, "will-change");
+    assert.equal(dry.json.books[0].after, null);
+});
+
 
 test("a book list file made on another library is refused", async () => {
     signIn("r:up");
@@ -324,7 +371,8 @@ test("a book list file made on another library is refused", async () => {
 
 async function startApprovalWrite() {
     signIn("r:up");
-    const p = start(["set-field", "--library", "dev", "--record-id", "A", "--field", "show.shellbook.user", "--value", "false", "--write", "--expect-changes", "1", "--save-change-record", "rec.json", "--require-approval", "--no-open"]);
+    const dry = await run(...hideA, "--dry-run");
+    const p = start([...hideA, "--write", "--expect-plan", dry.json.planId, "--save-change-record", "rec.json", "--require-approval", "--no-open"]);
     const [, url] = await waitFor(p.stderr, /Waiting for approval in the browser: (\S+)/);
     return { ...p, url };
 }
