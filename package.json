@@ -1,0 +1,24 @@
+{
+    "name": "@bloombooks/blorg",
+    "version": "0.1.0",
+    "description": "Internal Bloom team tool for Bloom Library. Unstable: its commands change without notice.",
+    "type": "module",
+    "scripts": {
+        "test": "node --test \"test/*.test.mjs\""
+    },
+    "bin": {
+        "blorg": "blorg.mjs"
+    },
+    "files": [
+        "blorg.mjs",
+        "README.md"
+    ],
+    "engines": {
+        "node": ">=22"
+    },
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/BloomBooks/blorg-cli.git"
+    },
+    "license": "MIT"
+}

@@ -12,6 +12,6 @@ steps (the PR link and the test-ideas comment).
 
 `npm test` runs `test/*.test.mjs`. Each test starts the real CLI as a separate process against
 `test/fake-parse.mjs`, a stand-in for Bloom Library's Parse server, with its own home folder.
-Two environment variables exist only for the tests: `BLORG_TEST_PARSE_URL` points the dev library
-at the fake server, and `BLORG_TEST_NO_BROWSER` stops blorg from opening a browser. A test never
-reaches dev.bloomlibrary.org or bloomlibrary.org.
+The environment variable `BLORG_TEST_PARSE_URL` exists only for the tests: it points the dev
+library at the fake server. Tests pass `--no-open`, so no browser opens. A test never reaches
+dev.bloomlibrary.org or bloomlibrary.org.

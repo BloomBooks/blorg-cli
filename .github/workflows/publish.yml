@@ -1,0 +1,40 @@
+name: Publish to npm
+
+on:
+    push:
+        branches:
+            - master
+    workflow_dispatch:
+
+permissions:
+    contents: read
+    id-token: write # npm trusted publishing (OIDC); no npm token is stored in the repo
+
+concurrency:
+    group: npm-publish
+    cancel-in-progress: false
+
+jobs:
+    publish:
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 24
+                  registry-url: https://registry.npmjs.org
+
+            - name: Tests
+              run: npm test
+
+            # major.minor come from package.json; the patch is this workflow's run number.
+            - name: Set version
+              run: |
+                  base=$(node -p "require('./package.json').version.split('.').slice(0,2).join('.')")
+                  npm version "$base.${{ github.run_number }}" --no-git-tag-version
+
+            - name: Publish
+              env:
+                  NODE_AUTH_TOKEN: ""
+              run: npm publish --provenance --access public
